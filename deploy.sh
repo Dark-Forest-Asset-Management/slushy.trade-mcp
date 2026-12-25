@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# slushy.trade-mcp prod deploy. Pushes code + .env to slushy.trade, installs
+# slushy.trade-mcp prod deploy. Pushes code to slushy.trade (.env only on first install), installs
 # deps, (re)installs the systemd unit, restarts the service. Mirrors
 # slushy-payment-watcher/deploy.sh.
 #
@@ -45,9 +45,16 @@ rsync -av --delete \
   --exclude dist \
   "$SCRIPT_DIR/" "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR/"
 
-echo "==> push .env (mode 600)"
-scp -q "$SCRIPT_DIR/.env" "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR/.env"
-ssh "$REMOTE_USER@$REMOTE_HOST" "chmod 600 $REMOTE_DIR/.env"
+# Never overwrite a prod .env that already exists: on 2026-12-18 this step
+# replaced prod's .env with a laptop copy missing HYPAPER_INTERNAL_SECRET and
+# MCP_DELEGATE_SECRET and took the service down. Seed only on first install.
+if ssh "$REMOTE_USER@$REMOTE_HOST" "test -s $REMOTE_DIR/.env"; then
+  echo "==> prod .env exists — leaving it untouched (edit it on the host)"
+else
+  echo "==> push .env (mode 600) — first install only"
+  scp -q "$SCRIPT_DIR/.env" "$REMOTE_USER@$REMOTE_HOST:$REMOTE_DIR/.env"
+  ssh "$REMOTE_USER@$REMOTE_HOST" "chmod 600 $REMOTE_DIR/.env"
+fi
 
 echo "==> npm ci on prod"
 ssh "$REMOTE_USER@$REMOTE_HOST" "cd $REMOTE_DIR && npm ci"

@@ -9,6 +9,7 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { TIERS, tierParams, stitchDepth, type RawBook } from './book-depth.js';
 import { hypaper, hlLiveInfo, resolveAsset, getSzDecimals } from './hypaper.js';
 import { fetchBracketSnapshot } from './bracket-tracker.js';
 import { priceToWire, sizeToWire } from './precision.js';
@@ -156,8 +157,36 @@ export function buildSession(wallet: string, mode: SessionMode = 'paper'): { ser
     async () => json(await info({ type: 'allMids' })));
 
   server.registerTool('get_l2_book',
-    { description: 'L2 order book for a coin.', inputSchema: { coin: z.string().describe('e.g. BTC') } },
-    async ({ coin }) => json(await info({ type: 'l2Book', coin })));
+    {
+      description: 'L2 order book for a coin. Hyperliquid returns at most 20 levels per side per request, '
+        + 'so the price range covered depends on nSigFigs: omitted = raw ticks (a few cents on HYPE), '
+        + '5 = fine, 4 = ~0.3%, 3 = ~3%, 2 = ~30% either side of mid. For walls at any distance use get_book_depth.',
+      inputSchema: {
+        coin: z.string().describe('e.g. BTC'),
+        nSigFigs: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5)]).optional()
+          .describe('Price bucket significant figures, 2 (coarsest) to 5. Omit for raw ticks.'),
+        mantissa: z.union([z.literal(2), z.literal(5)]).optional()
+          .describe('Only with nSigFigs=5: bucket mantissa 2 or 5 (HL API).'),
+      },
+    },
+    async ({ coin, nSigFigs, mantissa }) => json(await info({
+      type: 'l2Book', coin,
+      ...(nSigFigs ? { nSigFigs } : {}),
+      ...(nSigFigs === 5 && mantissa ? { mantissa } : {}),
+    })));
+
+  server.registerTool('get_book_depth',
+    {
+      description: 'Full-range order book for a coin, stitched from every Hyperliquid aggregation tier '
+        + '(raw ticks nearest mid, then nSigFigs 5, 4, 3, 2 further out). Not capped by us: coverage runs to '
+        + "the end of HL's coarsest tier, roughly 30% either side of mid. Each level carries its tier, "
+        + 'signed distance from mid in percent and notional. `walls` lists every level by notional, largest first.',
+      inputSchema: { coin: z.string().describe('e.g. HYPE') },
+    },
+    async ({ coin }) => {
+      const books = await Promise.all(TIERS.map((t) => info({ type: 'l2Book', coin, ...tierParams(t) }) as Promise<RawBook>));
+      return json(stitchDepth(coin, books));
+    });
 
   server.registerTool('get_candles',
     {

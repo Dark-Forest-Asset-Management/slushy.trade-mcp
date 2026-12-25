@@ -11,7 +11,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { TIERS, tierParams, stitchDepth, type RawBook } from './book-depth.js';
 import { hypaper, hlLiveInfo, resolveAsset, getSzDecimals } from './hypaper.js';
-import { fetchBracketSnapshot } from './bracket-tracker.js';
+import { fetchBracketSnapshot, fetchForcedFlow, fetchPositions, fetchReplay, fetchTrackerHealth } from './bracket-tracker.js';
 import { priceToWire, sizeToWire } from './precision.js';
 import { getAccessStatus } from './supporter.js';
 import { getChart, getDrawings, addAgentDrawing, clearAgentDrawings, bumpClearUserDrawings } from './chart-store.js';
@@ -214,6 +214,37 @@ export function buildSession(wallet: string, mode: SessionMode = 'paper'): { ser
     },
     async ({ dex }) => json(await info({ type: 'metaAndAssetCtxs', ...(dex ? { dex } : {}) })));
 
+  server.registerTool('transfer_perp_dex_usdc',
+    {
+      description: 'Move USDC collateral between the native perp account and a builder sub-DEX (xyz, flx, vntl, hyna, km, abcd, cash, para …) '
+        + 'for THIS wallet. direction to_dex = native perp → sub-DEX; from_dex = sub-DEX → native perp. '
+        + 'LIVE: queues a user-signed sendAsset for confirmation at slushy.trade (the server holds no key). '
+        + 'PAPER: moves the paper balance between the per-DEX buckets immediately. '
+        + 'Check get_all_dex_accounts first for withdrawable per DEX; HL rejects moving margin a position needs.',
+      inputSchema: {
+        dex: z.string().min(1).describe('builder sub-DEX name, e.g. xyz'),
+        direction: z.enum(['to_dex', 'from_dex']).describe('to_dex: native → sub-DEX; from_dex: sub-DEX → native'),
+        amount: z.string().describe('USDC amount as a decimal string, e.g. "250"'),
+      },
+    },
+    async ({ dex, direction, amount }) => {
+      if (!(Number(amount) > 0)) return json({ status: 'err', response: 'amount must be > 0' });
+      const sourceDex = direction === 'to_dex' ? '' : dex;
+      const destinationDex = direction === 'to_dex' ? dex : '';
+      // HL wants the token as "USDC:<tokenId>"; HyPaper ignores the token for
+      // the paper buckets, so one shape serves both modes.
+      const spot = await rawInfo({ type: 'spotMeta' }) as { tokens?: Array<{ name: string; tokenId: string }> };
+      const usdc = (spot.tokens ?? []).find((t) => t.name === 'USDC');
+      if (!usdc?.tokenId) return json({ status: 'err', response: 'USDC tokenId not found in spotMeta' });
+      const action = {
+        type: 'sendAsset', destination: wallet, sourceDex, destinationDex,
+        token: `USDC:${usdc.tokenId}`, amount, fromSubAccount: '',
+      };
+      const q = queueLive(`Transfer ${amount} USDC ${direction === 'to_dex' ? `native perp → ${dex}` : `${dex} → native perp`}`, action);
+      if (q) return json(q);
+      return json(await rawExchange(wallet, action));
+    });
+
   server.registerTool('get_perp_dexs',
     {
       description: 'List every builder-deployed perp sub-DEX (xyz, flx, vntl, hyna, km, abcd, cash, para) with their deployer, fee scale, asset OI caps, and funding multipliers. Use this to discover sub-DEXes before scoping other tools with `dex`. Index 0 is always null (native HL); indices 1+ are sub-DEXes.',
@@ -247,102 +278,146 @@ export function buildSession(wallet: string, mode: SessionMode = 'paper'): { ser
   server.registerTool('get_bracket_clusters',
     {
       description: [
-        'Price-bucketed density of resting trigger orders for a perp market — the bucketed view of `get_resting_brackets`. Same source (Black Owl ABCI snapshot, ~11 min staleness).',
-        'Returns: `{ asset_name, mid_usd, snapshot_block, snapshot_age_ms, bucket_width_usd, total_legs, in_range_legs, buckets: [{ price_low, price_high, tp_long_count, tp_long_size, tp_short_count, tp_short_size, sl_long_count, sl_long_size, sl_short_count, sl_short_size, entry_count, entry_size, entry_long_count, entry_long_size, entry_short_count, entry_short_size }] }`. `entry_count`/`entry_size` are the COMBINED entry totals at that bucket (kept for back-compat); `entry_long_*` and `entry_short_*` split that total by the underlying position\'s direction so callers can read net long vs. short conviction at a level.',
-        '`bandPct` clips to ±X% from mid before bucketing — default 25%, the band where execution actually matters. Set higher to see the long tail (XRP has triggers up to $100K). `bins` controls vertical resolution. Each bucket reports BOTH count and summed size across the four (kind, side) categories plus the entry-price line, so you can weight by either order count or dollar-value-of-positions.',
-        '`onlyOco: true` restricts to legs that are part of a complete tp+sl pair on the same wallet — the actual brackets, dropping ~60% of legs that are standalone TPs or SLs.',
+        'Price-bucketed map of resting trigger orders, open-position entries and exact liquidation levels for a perp market. Source: Black Owl HL node (ABCI snapshot every ~12 min, kept live from the fills stream: filled legs removed, positions and balances moved per block).',
+        'Legs are classified by INTENT, not by their tp/sl label: `exit` = reduce-only or closes the wallet\'s real position; `entry` = no position or same direction (breakout stop-buys, dip-buy triggers). On BTC half of the "TP-short" size was dip-buy entries — never read entry legs as take-profits.',
+        'Per bucket: exit_sell_* (closes longs), exit_buy_* (closes shorts), entry_buy_*, entry_sell_*, liq_long_* / liq_short_* (positions whose exact liquidation price falls here), pos_long_* / pos_short_* (open positions by entry price, ONE per position — never per leg). *_size in coin units, *_n counts.',
+        '`includeEntryLegs` (default true) keeps entry-intent legs in their own fields; `includeCrossed` (default false) keeps legs mark has already passed. `bandPct` clips to ±X% from mid (default 25). For the directional forced-vs-absorbing view use `get_forced_flow`.',
       ].join('\n\n'),
       inputSchema: {
-        coin: z.string().describe('e.g. "XRP", "BTC"'),
+        coin: z.string().describe('e.g. "XRP", "BTC", "xyz:GOOGL"'),
         bins: z.number().int().min(4).max(200).optional().describe('Number of price buckets (default 40).'),
-        bandPct: z.number().min(0.5).max(500).optional().describe('Clip to ±X% from mid before bucketing (default 25). Use 100+ to see the long tail.'),
-        onlyOco: z.boolean().optional().describe('Restrict to legs that are part of a complete tp+sl OCO pair on the same wallet (default false).'),
+        bandPct: z.number().min(0.5).max(500).optional().describe('Clip to ±X% from mid before bucketing (default 25).'),
+        includeEntryLegs: z.boolean().optional().describe('Include entry-intent legs (default true).'),
+        includeCrossed: z.boolean().optional().describe('Include legs mark has already crossed (default false).'),
+        minLiqNotional: z.number().min(0).optional().describe('Ignore positions below this USD notional for the liquidation fields (default 0).'),
       },
     },
-    async ({ coin, bins, bandPct, onlyOco }) => {
-      const snap = await fetchBracketSnapshot(coin);
+    async ({ coin, bins, bandPct, includeEntryLegs, includeCrossed, minLiqNotional }) => {
+      const [snap, pos] = await Promise.all([fetchBracketSnapshot(coin), fetchPositions(coin, minLiqNotional ?? 0)]);
       const mid = snap.mid_usd ?? 0;
       const band = (bandPct ?? 25) / 100;
       const N = bins ?? 40;
       const lo = mid * (1 - band);
       const hi = mid * (1 + band);
       const step = (hi - lo) / N;
-      type Bucket = {
-        price_low: number; price_high: number;
-        tp_long_count: number; tp_long_size: number;
-        tp_short_count: number; tp_short_size: number;
-        sl_long_count: number; sl_long_size: number;
-        sl_short_count: number; sl_short_size: number;
-        /** Combined entry totals — kept for backward compatibility with
-         *  any agent already reading these. New consumers should prefer
-         *  the per-side `entry_long_*` / `entry_short_*` fields. */
-        entry_count: number; entry_size: number;
-        /** Entries belonging to LONG underlying positions (side='A'
-         *  triggers — sell to close). */
-        entry_long_count: number; entry_long_size: number;
-        /** Entries belonging to SHORT underlying positions (side='B'
-         *  triggers — buy to close). */
-        entry_short_count: number; entry_short_size: number;
+      const FIELDS = ['exit_sell', 'exit_buy', 'entry_buy', 'entry_sell', 'liq_long', 'liq_short', 'pos_long', 'pos_short'] as const;
+      type F = typeof FIELDS[number];
+      type Bucket = { price_low: number; price_high: number } & Record<`${F}_size`, number> & Record<`${F}_n`, number>;
+      const empty = (i: number): Bucket => {
+        const b = { price_low: lo + i * step, price_high: lo + (i + 1) * step } as Bucket;
+        for (const f of FIELDS) { b[`${f}_size`] = 0; b[`${f}_n`] = 0; }
+        return b;
       };
-      const empty = (i: number): Bucket => ({
-        price_low: lo + i * step, price_high: lo + (i + 1) * step,
-        tp_long_count: 0, tp_long_size: 0,
-        tp_short_count: 0, tp_short_size: 0,
-        sl_long_count: 0, sl_long_size: 0,
-        sl_short_count: 0, sl_short_size: 0,
-        entry_count: 0, entry_size: 0,
-        entry_long_count: 0, entry_long_size: 0,
-        entry_short_count: 0, entry_short_size: 0,
-      });
       const buckets: Bucket[] = Array.from({ length: N }, (_, i) => empty(i));
-      const wanted = onlyOco
-        ? snap.legs.filter((L) => L.bracket === 'oco')
-        : snap.legs;
-      let inRange = 0;
-      const placeAt = (px: number | null, sz: number, kind: 'tp' | 'sl' | 'entry', side: 'A' | 'B' | null): void => {
-        if (px == null || !Number.isFinite(px) || px < lo || px > hi || sz <= 0) return;
-        const i = Math.min(N - 1, Math.max(0, Math.floor((px - lo) / step)));
-        const b = buckets[i];
-        if (kind === 'entry') {
-          // Combined totals — kept for back-compat.
-          b.entry_count++;
-          b.entry_size += sz;
-          // New per-side aggregates. side='A' triggers close LONGS, so
-          // the underlying position is long → entry_long; side='B' is
-          // the inverse. Legs with no side (shouldn't happen for
-          // entries) are dropped from the split but still in the
-          // combined total.
-          if (side === 'A')      { b.entry_long_count++;  b.entry_long_size  += sz; }
-          else if (side === 'B') { b.entry_short_count++; b.entry_short_size += sz; }
-        }
-        else if (kind === 'tp' && side === 'A') { b.tp_long_count++;  b.tp_long_size  += sz; }
-        else if (kind === 'tp' && side === 'B') { b.tp_short_count++; b.tp_short_size += sz; }
-        else if (kind === 'sl' && side === 'A') { b.sl_long_count++;  b.sl_long_size  += sz; }
-        else if (kind === 'sl' && side === 'B') { b.sl_short_count++; b.sl_short_size += sz; }
+      const put = (px: number | null | undefined, sz: number, f: F) => {
+        if (px == null || !Number.isFinite(px) || px < lo || px > hi || !(sz > 0)) return;
+        const b = buckets[Math.min(N - 1, Math.max(0, Math.floor((px - lo) / step)))];
+        b[`${f}_size`] += sz; b[`${f}_n`] += 1;
       };
-      for (const L of wanted) {
-        if (L.trigger_px != null && L.trigger_px >= lo && L.trigger_px <= hi) inRange++;
-        placeAt(L.trigger_px, L.size, L.kind, L.side);
-        // Pass the leg's side through so the entry can be split into
-        // entry_long / entry_short based on the underlying position
-        // direction (which is the leg's `side` — sell-trigger=long,
-        // buy-trigger=short).
-        placeAt(L.entry_px, L.size, 'entry', L.side);
+      let usedLegs = 0;
+      for (const L of snap.legs) {
+        if (L.crossed && !includeCrossed) continue;
+        if (L.intent === 'entry' && includeEntryLegs === false) continue;
+        if (!(L.size > 0)) continue;
+        usedLegs++;
+        const f: F = L.intent === 'exit' ? (L.side === 'A' ? 'exit_sell' : 'exit_buy') : (L.side === 'B' ? 'entry_buy' : 'entry_sell');
+        put(L.trigger_px, L.size, f);
+      }
+      for (const P of pos.positions) {
+        put(P.entry_px, P.size, P.side === 'long' ? 'pos_long' : 'pos_short');
+        put(P.liq_px, P.size, P.side === 'long' ? 'liq_long' : 'liq_short');
       }
       return json({
-        asset_name: snap.asset_name,
-        mid_usd: snap.mid_usd,
-        snapshot_block: snap.snapshot_block,
-        snapshot_age_ms: snap.snapshot_age_ms,
-        band_low_usd: lo,
-        band_high_usd: hi,
-        bucket_width_usd: step,
-        total_legs: snap.legs.length,
-        filtered_legs: wanted.length,
-        in_range_legs: inRange,
-        buckets,
+        asset_name: snap.asset_name, mid_usd: snap.mid_usd, mid_source: snap.mid_source,
+        snapshot_block: snap.snapshot_block, snapshot_age_ms: snap.snapshot_age_ms,
+        live_block: snap.live_block, fills_applied: snap.fills_applied,
+        band_low_usd: lo, band_high_usd: hi, bucket_width_usd: step,
+        total_legs: snap.legs.length, used_legs: usedLegs, positions: pos.positions.length,
+        buckets: buckets.filter((b) => FIELDS.some((f) => b[`${f}_n`] > 0)),
       });
     });
+
+  server.registerTool('get_liquidation_levels',
+    {
+      description: [
+        'Exact liquidation prices of every open position on a perp market, from the Black Owl HL node snapshot (signed size, entry notional, leverage mode, isolated margin, account raw USD) run through HL\'s formula: liq = mark - side * margin_available / size / (1 - l * side), l = 1/(2*maxLeverage of the margin tier). Cross accounts use account value minus total maintenance. Marked to the live mid; positions and balances move with the fills stream between snapshots. The daemon self-checks a random sample against HL\'s own liquidationPx on every load (see `get_bracket_map_health`).',
+        'Returns buckets of liquidation size (coin units) and notional by side, plus the largest positions by notional with their liquidation prices. These are levels where forced market orders WILL hit the book if mark reaches them — not estimates from open interest.',
+      ].join('\n\n'),
+      inputSchema: {
+        coin: z.string().describe('e.g. "BTC"'),
+        bins: z.number().int().min(4).max(200).optional().describe('Price buckets (default 40).'),
+        bandPct: z.number().min(0.5).max(500).optional().describe('±X% from mid (default 25).'),
+        minNotional: z.number().min(0).optional().describe('Ignore positions below this USD notional (default 0).'),
+        top: z.number().int().min(0).max(100).optional().describe('How many largest positions to list (default 15).'),
+      },
+    },
+    async ({ coin, bins, bandPct, minNotional, top }) => {
+      const pos = await fetchPositions(coin, minNotional ?? 0);
+      const mid = pos.mid_usd ?? 0;
+      const band = (bandPct ?? 25) / 100;
+      const N = bins ?? 40;
+      const lo = mid * (1 - band), hi = mid * (1 + band), step = (hi - lo) / N;
+      const buckets = Array.from({ length: N }, (_, i) => ({
+        price_low: lo + i * step, price_high: lo + (i + 1) * step,
+        long_size: 0, long_n: 0, long_notional_usd: 0, short_size: 0, short_n: 0, short_notional_usd: 0,
+      }));
+      let inBand = 0;
+      for (const P of pos.positions) {
+        const lp = P.liq_px;
+        if (lp == null || lp < lo || lp > hi) continue;
+        inBand++;
+        const b = buckets[Math.min(N - 1, Math.max(0, Math.floor((lp - lo) / step)))];
+        if (P.side === 'long') { b.long_size += P.size; b.long_n++; b.long_notional_usd += P.size * lp; }
+        else { b.short_size += P.size; b.short_n++; b.short_notional_usd += P.size * lp; }
+      }
+      const largest = [...pos.positions].sort((a, b) => b.notional_usd - a.notional_usd).slice(0, top ?? 15);
+      return json({
+        asset_name: pos.asset_name, mid_usd: pos.mid_usd, snapshot_block: pos.snapshot_block,
+        snapshot_age_ms: pos.snapshot_age_ms, live_block: pos.live_block, fills_applied: pos.fills_applied,
+        positions: pos.positions.length, positions_in_band: inBand, bucket_width_usd: step,
+        buckets: buckets.filter((b) => b.long_n + b.short_n > 0), largest,
+      });
+    });
+
+  server.registerTool('get_forced_flow',
+    {
+      description: [
+        'Directional forced-flow map: for each price bucket away from mid, the volume that trades WITH the move when price gets there (stop-sells and long liquidations below mid; stop-buys and short liquidations above) versus what absorbs it (opposite-side triggers plus resting book depth from HL\'s stitched l2Book tiers). Cumulative from mid outward; `pressure` = cum_forced / cum_absorbing. A bucket with pressure > 1 is where forced orders exceed the liquidity between here and there — the cascade zone. This is computed from actual resting orders, actual positions and the actual book; it is not a density estimate.',
+        'Also returns `first_pressure_above_1` for each direction: the nearest price where the cascade condition is met, or null.',
+      ].join('\n\n'),
+      inputSchema: {
+        coin: z.string().describe('e.g. "BTC"'),
+        bins: z.number().int().min(10).max(400).optional().describe('Price buckets across the band (default 100).'),
+        bandPct: z.number().min(0.5).max(100).optional().describe('±X% from mid (default 25).'),
+      },
+    },
+    async ({ coin, bins, bandPct }) => {
+      const ff = await fetchForcedFlow(coin, (bandPct ?? 25) / 100, bins ?? 100);
+      const mid = ff.mid_usd;
+      let down: number | null = null, up: number | null = null;
+      for (const r of ff.rows) {
+        if (r.pressure != null && r.pressure > 1) {
+          if (r.price_high <= mid) down = down == null ? r.price_high : Math.max(down, r.price_high);
+          if (r.price_low >= mid && up == null) up = r.price_low;
+        }
+      }
+      return json({ ...ff, first_pressure_above_1: { down, up },
+        rows: ff.rows.filter((r) => r.forced > 0 || r.absorbing > 0 || r.liq > 0 || r.book > 0) });
+    });
+
+  server.registerTool('get_bracket_map_health',
+    {
+      description: 'Freshness and accuracy of the bracket/liquidation map source: loaded snapshot block, age, fills applied live, legs removed live, and the latest liquidation self-check (our liq price vs HL\'s liquidationPx on a random sample of cross and isolated positions). Use before trusting levels on a thin market.',
+      inputSchema: {},
+    },
+    async () => json(await fetchTrackerHealth()));
+
+  server.registerTool('get_bracket_map_accuracy',
+    {
+      description: 'Replay-harness report for a market: for past snapshots, the forced flow the map predicted per price bucket versus the trigger fills and liquidations that actually printed when price crossed those buckets (from the node\'s fills stream). Returns recall (share of realized forced volume that sat in predicted buckets) and hit rate per crossed bucket. 404 if the harness has not run for the coin.',
+      inputSchema: { coin: z.string().describe('e.g. "BTC"') },
+    },
+    async ({ coin }) => json(await fetchReplay(coin)));
 
   server.registerTool('get_chart_image',
     { description: 'The latest chart screenshot (with drawings) the user exported from slushy, returned as an image for visual analysis. Errors if none has been uploaded yet.' },

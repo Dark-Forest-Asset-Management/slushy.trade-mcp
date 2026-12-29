@@ -11,7 +11,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { TIERS, tierParams, stitchDepth, type RawBook } from './book-depth.js';
 import { hypaper, hlLiveInfo, resolveAsset, getSzDecimals } from './hypaper.js';
-import { fetchBracketSnapshot, fetchForcedFlow, fetchPositions, fetchReplay, fetchTrackerHealth } from './bracket-tracker.js';
+import { fetchBracketSnapshot, fetchForcedFlow, fetchLiquidityMap, fetchPositions, fetchReplay, fetchTrackerHealth } from './bracket-tracker.js';
 import { priceToWire, sizeToWire } from './precision.js';
 import { getAccessStatus } from './supporter.js';
 import { getChart, getDrawings, addAgentDrawing, clearAgentDrawings, bumpClearUserDrawings } from './chart-store.js';
@@ -293,7 +293,29 @@ export function buildSession(wallet: string, mode: SessionMode = 'paper'): { ser
       },
     },
     async ({ coin, bins, bandPct, includeEntryLegs, includeCrossed, minLiqNotional }) => {
-      const [snap, pos] = await Promise.all([fetchBracketSnapshot(coin), fetchPositions(coin, minLiqNotional ?? 0)]);
+      // Default path is the binary /map blob (no crossed legs in it, so the
+      // includeCrossed=true request keeps the full JSON ledger).
+      type ClusterLeg = { trigger_px: number | null; size: number; side: 'A' | 'B'; intent: 'exit' | 'entry'; crossed: boolean };
+      type ClusterPos = { side: 'long' | 'short'; size: number; entry_px: number | null; liq_px: number | null };
+      let legs: ClusterLeg[]; let positions: ClusterPos[];
+      let meta: { asset_name: string; mid_usd: number | null; mid_source: string; snapshot_block: number | null; snapshot_age_ms: number | null; live_block: number | null; fills_applied: number | null; source: 'map' | 'json' };
+      if (includeCrossed) {
+        const [snap, pos] = await Promise.all([fetchBracketSnapshot(coin), fetchPositions(coin, minLiqNotional ?? 0)]);
+        legs = snap.legs; positions = pos.positions;
+        meta = { asset_name: snap.asset_name, mid_usd: snap.mid_usd, mid_source: snap.mid_source, snapshot_block: snap.snapshot_block,
+          snapshot_age_ms: snap.snapshot_age_ms, live_block: snap.live_block, fills_applied: snap.fills_applied, source: 'json' };
+      } else {
+        const m = await fetchLiquidityMap(coin);
+        legs = m.legs;
+        const minN = minLiqNotional ?? 0;
+        const mid = m.header.mid;
+        // tracker's minNotional is |size| * mark; mark == header.mid
+        positions = minN > 0 && mid != null ? m.positions.filter((P) => P.size * mid >= minN) : m.positions;
+        meta = { asset_name: m.header.coin, mid_usd: mid, mid_source: 'live', snapshot_block: m.header.snapshot_block,
+          snapshot_age_ms: m.header.snapshot_age_ms, live_block: m.header.live_block, fills_applied: null, source: 'map' };
+      }
+      const snap = { ...meta, legs };
+      const pos = { positions };
       const mid = snap.mid_usd ?? 0;
       const band = (bandPct ?? 25) / 100;
       const N = bins ?? 40;
@@ -405,14 +427,14 @@ export function buildSession(wallet: string, mode: SessionMode = 'paper'): { ser
         rows: ff.rows.filter((r) => r.forced > 0 || r.absorbing > 0 || r.liq > 0 || r.book > 0) });
     });
 
-  server.registerTool('get_bracket_map_health',
+  server.registerTool('get_liquidity_map_health',
     {
       description: 'Freshness and accuracy of the bracket/liquidation map source: loaded snapshot block, age, fills applied live, legs removed live, and the latest liquidation self-check (our liq price vs HL\'s liquidationPx on a random sample of cross and isolated positions). Use before trusting levels on a thin market.',
       inputSchema: {},
     },
     async () => json(await fetchTrackerHealth()));
 
-  server.registerTool('get_bracket_map_accuracy',
+  server.registerTool('get_liquidity_map_accuracy',
     {
       description: 'Replay-harness report for a market: for past snapshots, the forced flow the map predicted per price bucket versus the trigger fills and liquidations that actually printed when price crossed those buckets (from the node\'s fills stream). Returns recall (share of realized forced volume that sat in predicted buckets) and hit rate per crossed bucket. 404 if the harness has not run for the coin.',
       inputSchema: { coin: z.string().describe('e.g. "BTC"') },

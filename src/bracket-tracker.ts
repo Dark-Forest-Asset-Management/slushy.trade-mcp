@@ -13,6 +13,7 @@
  */
 
 import { config } from './config.js';
+import { decodeLiquidityMap, type LiquidityMapDecoded } from './liquidity-map-wire.js';
 
 export interface BracketLeg {
   /** EVM wallet placing the trigger. */
@@ -154,6 +155,19 @@ export function fetchReplay(coin: string): Promise<unknown> {
 }
 
 
+
+/** Binary Liquidity Map blob (/map/<coin>): only the columns the map draws,
+ *  ~48x smaller than triggers+positions JSON for BTC. Crossed legs are not in
+ *  it, so callers that need them must use fetchBracketSnapshot. */
+export async function fetchLiquidityMap(coin: string): Promise<LiquidityMapDecoded> {
+  const url = `${config.bracketTrackerUrl}/map/${encodeURIComponent(coin.toUpperCase())}`;
+  const r = await fetch(url, { headers: { 'accept-encoding': 'gzip' } });
+  if (!r.ok) {
+    const text = await r.text();
+    throw new Error(`bracket-tracker ${url} HTTP ${r.status}: ${text.slice(0, 200)}`);
+  }
+  return decodeLiquidityMap(await r.arrayBuffer());
+}
 
 export function fetchTrackerHealth(): Promise<unknown> {
   return fetchTracker('/health');
